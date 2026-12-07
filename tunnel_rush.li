@@ -1,0 +1,513 @@
+Header
+  + name := Tunnel_rush
+
+Inherit
+  + parent_game:Flat Game
+
+Insert
+  - parent_colors:Flat Colors
+
+Private
+  // Player state
+  - ship_x:Real32 := 0.0
+  - ship_y:Real32 := 0.0
+  - target_x:Real32 := 0.0
+  - target_y:Real32 := 0.0
+  - ship_vx:Real32 := 0.0
+  - ship_vy:Real32 := 0.0
+  - ship_roll:Real32 := 0.0
+  - last_mouse_x:Real32 := -1.0
+  - last_mouse_y:Real32 := -1.0
+
+  // Game state
+  - coins:Int := 0
+  - high_coins:Int := 0
+  - shields:Int := 3
+  - invuln_timer:Int := 0
+  - game_over:Boolean := False
+  - speed:Real32 := 0.22
+  - anim_t:Real32 := 0.0
+  - shake_time:Int := 0
+  - last_time:Uint64 := 0
+
+  // Tunnel rings (Z depth from 1.5 to 49.5)
+  - ring_z:Array Real32 := Array Real32.create_with_capacity 16
+
+  // Asteroids: x, y, z, rot, radius
+  - ast_x:Array Real32 := Array Real32.create_with_capacity 16
+  - ast_y:Array Real32 := Array Real32.create_with_capacity 16
+  - ast_z:Array Real32 := Array Real32.create_with_capacity 16
+  - ast_rot:Array Real32 := Array Real32.create_with_capacity 16
+  - ast_rad:Array Real32 := Array Real32.create_with_capacity 16
+
+  // Coins: x, y, z, rot
+  - coin_x:Array Real32 := Array Real32.create_with_capacity 10
+  - coin_y:Array Real32 := Array Real32.create_with_capacity 10
+  - coin_z:Array Real32 := Array Real32.create_with_capacity 10
+  - coin_rot:Array Real32 := Array Real32.create_with_capacity 10
+
+  - tunnel_r:Real32 := 5.5
+  - fov:Real32 := 420.0
+
+Public
+
+  - init_graph <-
+  (
+    restart_game
+  )
+
+  - restart_game <-
+  ( + rz:Real32
+    + ax, ay, az, ar:Real32
+    + cx, cy, cz:Real32
+
+    ship_x := 0.0
+    ship_y := 0.0
+    target_x := 0.0
+    target_y := 0.0
+    ship_vx := 0.0
+    ship_vy := 0.0
+    ship_roll := 0.0
+    coins := 0
+    shields := 3
+    invuln_timer := 0
+    speed := 0.22
+    game_over := False
+    shake_time := 0
+    last_time := Time.gettimeofday
+
+    ring_z.clear
+    0.to 15 do { i:Int
+      rz := 2.0 + (i.to_real32 * 3.0)
+      ring_z.add_last rz
+    }
+
+    ast_x.clear
+    ast_y.clear
+    ast_z.clear
+    ast_rot.clear
+    ast_rad.clear
+    0.to 11 do { i:Int
+      ax := (Int.random_between (-40) and 40).to_real32 * 0.1
+      ay := (Int.random_between (-40) and 40).to_real32 * 0.1
+      az := 18.0 + (i.to_real32 * 3.2)
+      ar := 0.55 + (Int.random_between 0 and 5).to_real32 * 0.08
+      ast_x.add_last ax
+      ast_y.add_last ay
+      ast_z.add_last az
+      ast_rot.add_last (i.to_real32 * 0.6)
+      ast_rad.add_last ar
+    }
+
+    coin_x.clear
+    coin_y.clear
+    coin_z.clear
+    coin_rot.clear
+    0.to 7 do { i:Int
+      cx := (Int.random_between (-35) and 35).to_real32 * 0.1
+      cy := (Int.random_between (-35) and 35).to_real32 * 0.1
+      cz := 12.0 + (i.to_real32 * 5.0)
+      coin_x.add_last cx
+      coin_y.add_last cy
+      coin_z.add_last cz
+      coin_rot.add_last (i.to_real32 * 0.8)
+    }
+  )
+
+  - clamp_to_tunnel <-
+  ( + dist, max_r:Real32
+    max_r := tunnel_r - 1.1
+    dist := (target_x * target_x + target_y * target_y).sqrt
+    (dist > max_r).if {
+      target_x := target_x * (max_r / dist)
+      target_y := target_y * (max_r / dist)
+    }
+  )
+
+  - motion <-
+  ( + mx, my, dt, step:Real32
+    + rz, ax, ay, az, ar, dx, dy, dz, dist2:Real32
+    + cx, cy, cz:Real32
+    + now:Uint64
+
+    now := Time.gettimeofday
+    (last_time = 0).if { last_time := now; }
+    dt := (now - last_time).to_real32 / 1_000_000.0
+    last_time := now
+    (dt > 0.05).if { dt := 0.05; }
+    (dt <= 0.0).if { dt := 0.001; }
+    step := dt * 60.0
+
+    anim_t := anim_t + 0.08 * step
+    (shake_time > 0).if { shake_time := shake_time - 1; }
+    (invuln_timer > 0).if { invuln_timer := invuln_timer - 1; }
+
+    (! game_over).if {
+      // Dynamic speed based on collected coins (units per 1/60s frame)
+      speed := (0.22 + (coins.to_real32 * 0.008).min 0.55) * step
+
+      // Mouse control: update target only when mouse moves
+      mx := Hand.x_cur.to_real32
+      my := Hand.y_cur.to_real32
+      ((last_mouse_x >= 0.0) && {(mx != last_mouse_x) || {my != last_mouse_y}}).if {
+        target_x := ((mx / width.to_real32) - 0.5) * 10.0
+        target_y := (0.5 - (my / height.to_real32)) * 10.0
+        clamp_to_tunnel
+      }
+      last_mouse_x := mx
+      last_mouse_y := my
+
+      // Smooth ship movement
+      ship_vx := (target_x - ship_x) * (0.18 * step).min 1.0
+      ship_vy := (target_y - ship_y) * (0.18 * step).min 1.0
+      ship_x := ship_x + ship_vx
+      ship_y := ship_y + ship_vy
+      ship_roll := ship_roll + ((- ship_vx * 0.9) - ship_roll) * (0.2 * step).min 1.0
+
+      // Move tunnel rings toward camera (z -> 1.0)
+      0.to (ring_z.upper) do { i:Int
+        rz := ring_z.at i - speed
+        (rz < 1.5).if {
+          rz := rz + 48.0
+        }
+        ring_z.at i put rz
+      }
+
+      // Move asteroids & check collisions (player is at z = 3.5)
+      0.to (ast_z.upper) do { i:Int
+        az := ast_z.at i - speed
+        (az < 1.5).if {
+          ax := (Int.random_between (-40) and 40).to_real32 * 0.1
+          ay := (Int.random_between (-40) and 40).to_real32 * 0.1
+          az := 46.0 + (Int.random_between 0 and 8).to_real32
+          ar := 0.55 + (Int.random_between 0 and 5).to_real32 * 0.08
+          ast_x.at i put ax
+          ast_y.at i put ay
+          ast_rad.at i put ar
+        } else {
+          ax := ast_x.at i
+          ay := ast_y.at i
+          ar := ast_rad.at i
+        }
+        ast_z.at i put az
+
+        (invuln_timer = 0).if {
+          dx := ax - ship_x
+          dy := ay - ship_y
+          dz := az - 3.5
+          dist2 := dx*dx + dy*dy + dz*dz
+          (dist2 < ((ar + 0.55) * (ar + 0.55))).if {
+            shields := shields - 1
+            invuln_timer := 45
+            shake_time := 15
+            ast_z.at i put 48.0
+            (shields <= 0).if {
+              game_over := True
+              (coins > high_coins).if { high_coins := coins; }
+            }
+          }
+        }
+      }
+
+      // Move coins & check collection
+      0.to (coin_z.upper) do { i:Int
+        cz := coin_z.at i - speed
+        (cz < 1.5).if {
+          cx := (Int.random_between (-35) and 35).to_real32 * 0.1
+          cy := (Int.random_between (-35) and 35).to_real32 * 0.1
+          cz := 46.0 + (Int.random_between 0 and 8).to_real32
+          coin_x.at i put cx
+          coin_y.at i put cy
+        } else {
+          cx := coin_x.at i
+          cy := coin_y.at i
+        }
+        coin_z.at i put cz
+
+        dx := cx - ship_x
+        dy := cy - ship_y
+        dz := (cz - 3.5).abs
+        ((dz < 1.2) && {(dx*dx + dy*dy) < (1.45 * 1.45)}).if {
+          coins := coins + 1
+          (coins > high_coins).if { high_coins := coins; }
+          coin_z.at i put 47.0
+          coin_x.at i put ((Int.random_between (-35) and 35).to_real32 * 0.1)
+          coin_y.at i put ((Int.random_between (-35) and 35).to_real32 * 0.1)
+        }
+      }
+    }
+  )
+
+  - draw <-
+  ( + cx0, cy0, sx, sy, sr, rz, ax, ay, az, ar, c_x, c_y, c_z, ang, px, py:Real32
+    + alpha_i:Int
+    + col:Color
+
+    // Background
+    fill_color (Color.rgb (8, 10, 22))
+    rect (0, 0) size (width, height)
+    fill
+
+    cx0 := width * 0.5 - ship_x * 18.0
+    cy0 := height * 0.5 + ship_y * 18.0
+    (shake_time > 0).if {
+      cx0 := cx0 + (Int.random_between (-6) and 6).to_real32
+      cy0 := cy0 + (Int.random_between (-6) and 6).to_real32
+    }
+
+    // 1. Draw Tunnel Rings (back to front)
+    0.to (ring_z.upper) do { i:Int
+      rz := ring_z.at i
+      sr := (tunnel_r / rz) * fov
+      alpha_i := (255.0 * (1.0 - (rz / 52.0))).to_int.max 20.min 255
+      ((i % 2) = 0).if {
+        col := Color.rgba (0, 220, 255, alpha_i)
+      } else {
+        col := Color.rgba (220, 40, 255, alpha_i)
+      }
+      stroke_color col
+      stroke_width ((10.0 / rz).max 1.2)
+      begin_path
+      0.to 8 do { s:Int
+        ang := s.to_real32 * 0.785398 + (anim_t * 0.15)
+        px := cx0 + ang.cos * sr
+        py := cy0 + ang.sin * sr
+        (s = 0).if { move_to (px, py); } else { line_to (px, py); }
+      }
+      stroke
+    }
+
+    // 2. Draw Asteroids (static orientation, rocky texture with craters)
+    0.to (ast_z.upper) do { i:Int
+      az := ast_z.at i
+      (az > 1.8).if {
+        ax := ast_x.at i
+        ay := ast_y.at i
+        ar := ast_rad.at i
+        sx := cx0 + (ax / az) * fov
+        sy := cy0 - (ay / az) * fov
+        sr := (ar / az) * fov
+        alpha_i := (255.0 * (1.0 - (az / 52.0))).to_int.max 40.min 255
+
+        fill_color (Color.rgba (95, 100, 115, alpha_i))
+        stroke_color (Color.rgba (190, 200, 220, alpha_i))
+        stroke_width ((6.0 / az).max 1.0)
+        begin_path
+        0.to 7 do { s:Int
+          ang := s.to_real32 * 0.8976 + ast_rot.at i
+          ((s % 2) = 0).if {
+            px := sx + ang.cos * sr
+            py := sy + ang.sin * sr
+          } else {
+            px := sx + ang.cos * (sr * 0.82)
+            py := sy + ang.sin * (sr * 0.82)
+          }
+          (s = 0).if { move_to (px, py); } else { line_to (px, py); }
+        }
+        fill
+        stroke
+
+        // Rocky craters / texture details
+        fill_color (Color.rgba (65, 68, 80, alpha_i))
+        begin_path
+        circle (sx - sr * 0.28, sy - sr * 0.2) radius (sr * 0.22)
+        fill
+        begin_path
+        circle (sx + sr * 0.25, sy + sr * 0.18) radius (sr * 0.16)
+        fill
+        begin_path
+        circle (sx + sr * 0.05, sy - sr * 0.32) radius (sr * 0.1)
+        fill
+      }
+    }
+
+    // 3. Draw Coins (static, detailed gold coin with rim & emblem)
+    0.to (coin_z.upper) do { i:Int
+      c_z := coin_z.at i
+      (c_z > 1.8).if {
+        c_x := coin_x.at i
+        c_y := coin_y.at i
+        sx := cx0 + (c_x / c_z) * fov
+        sy := cy0 - (c_y / c_z) * fov
+        sr := (0.45 / c_z) * fov
+        alpha_i := (255.0 * (1.0 - (c_z / 52.0))).to_int.max 60.min 255
+
+        // Outer gold disc
+        fill_color (Color.rgba (255, 205, 0, alpha_i))
+        stroke_color (Color.rgba (255, 245, 150, alpha_i))
+        stroke_width ((5.0 / c_z).max 1.0)
+        begin_path
+        circle (sx, sy) radius sr
+        fill
+        stroke
+
+        // Inner embossed ring
+        stroke_color (Color.rgba (210, 150, 0, alpha_i))
+        stroke_width ((3.0 / c_z).max 0.8)
+        begin_path
+        circle (sx, sy) radius (sr * 0.72)
+        stroke
+
+        // Center shine / emblem
+        fill_color (Color.rgba (255, 250, 190, alpha_i))
+        begin_path
+        rect (sx - sr * 0.12, sy - sr * 0.38) size (sr * 0.24, sr * 0.76) radius (sr * 0.08)
+        fill
+      }
+    }
+
+    // 4. Draw Player Ship
+    (! game_over).if {
+      sx := cx0 + (ship_x / 3.5) * fov
+      sy := cy0 - (ship_y / 3.5) * fov
+      ((invuln_timer % 6) >= 3).if {
+        fill_color white
+      } else {
+        fill_color cyan
+      }
+      stroke_color dodger_blue
+      stroke_width 2.5
+      begin_path
+      move_to (sx, sy - 24.0)
+      line_to (sx + 28.0, sy + 16.0 + ship_roll * 12.0)
+      line_to (sx, sy + 6.0)
+      line_to (sx - 28.0, sy + 16.0 - ship_roll * 12.0)
+      close_path
+      fill
+      stroke
+    }
+
+    draw_hud
+  )
+
+  - draw_hud <-
+  ( + txt:String_buffer
+    txt := String_buffer.create 64
+
+    // Top-left: Coin icon + count, Trophy icon + record
+    fill_color (Color.rgba (0, 0, 0, 150))
+    rect (16, 16) size (140, 80) radius 10.0
+    fill
+
+    // Coin icon
+    fill_color (Color.rgb (255, 205, 0))
+    stroke_color (Color.rgb (255, 245, 150))
+    stroke_width 1.5
+    begin_path
+    circle (38, 38) radius 10.0
+    fill
+    stroke
+    fill_color (Color.rgb (255, 250, 190))
+    begin_path
+    rect (36.5, 33) size (3, 10) radius 1.0
+    fill
+
+    font_size 24.0
+    fill_color gold
+    txt.clear
+    coins.append_in txt
+    text (58, 46) msg txt
+
+    // Trophy cup icon
+    fill_color (Color.rgb (230, 190, 60))
+    begin_path
+    move_to (30, 64)
+    line_to (46, 64)
+    line_to (43, 74)
+    line_to (33, 74)
+    close_path
+    fill
+    begin_path
+    rect (36.5, 74) size (3, 5)
+    rect (32, 79) size (12, 3)
+    fill
+
+    font_size 18.0
+    fill_color silver
+    txt.clear
+    high_coins.append_in txt
+    text (58, 79) msg txt
+
+    // Top-right: 3 Hearts
+    fill_color (Color.rgba (0, 0, 0, 150))
+    rect (width - 170, 16) size (154, 50) radius 10.0
+    fill
+    0.to 2 do { h:Int
+      + hx, hy:Real32
+      hx := width - 142.0 + (h.to_real32 * 44.0)
+      hy := 38.0
+      (h < shields).if {
+        fill_color (Color.rgb (255, 60, 90))
+      } else {
+        fill_color (Color.rgba (100, 100, 115, 110))
+      }
+      begin_path
+      circle (hx - 6.0, hy - 3.0) radius 7.0
+      circle (hx + 6.0, hy - 3.0) radius 7.0
+      move_to (hx - 12.5, hy)
+      line_to (hx, hy + 13.0)
+      line_to (hx + 12.5, hy)
+      close_path
+      fill
+    }
+
+    // Controls hint
+    font_size 14.0
+    fill_color (Color.rgba (220, 220, 220, 180))
+    text (20, height - 20) msg "Souris ou Fleches: deplacer | Espace: rejouer | Q: quitter"
+
+    // Game Over overlay
+    (game_over).if {
+      fill_color (Color.rgba (0, 0, 0, 180))
+      rect (width * 0.5 - 210, height * 0.5 - 90) size (420, 180) radius 16.0
+      fill
+
+      font_size 40.0
+      fill_color red
+      text (width * 0.5 - 120, height * 0.5 - 30) msg "GAME OVER"
+
+      font_size 22.0
+      fill_color gold
+      txt.clear
+      txt.append "Pieces recoltees : "
+      coins.append_in txt
+      text (width * 0.5 - 110, height * 0.5 + 15) msg txt
+
+      font_size 18.0
+      fill_color white
+      text (width * 0.5 - 135, height * 0.5 + 55) msg "Appuyez sur ESPACE pour rejouer"
+    }
+  )
+
+  - key s:String cmd c:Uint8 :Boolean <-
+  (
+    Quit_key.on s
+    (s.first)
+    .when ' ' then {
+      (game_over).if { restart_game; }
+    }
+    .when 'L' then {
+      target_x := target_x - 1.0
+      clamp_to_tunnel
+    }
+    .when 'R' then {
+      target_x := target_x + 1.0
+      clamp_to_tunnel
+    }
+    .when 'U' then {
+      target_y := target_y + 1.0
+      clamp_to_tunnel
+    }
+    .when 'D' then {
+      target_y := target_y - 1.0
+      clamp_to_tunnel
+    }
+    .when 'q' then { System.exit 0; }
+    True
+  )
+
+  - main <-
+  (
+    init "Tunnel Rush 3D - Lisaac Omega" size (1024, 768)
+    Paper.run
+  )
